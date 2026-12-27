@@ -1,4 +1,5 @@
 #include "ordering.h"
+#include "ute_sequence.h"
 #include <algorithm>
 #include <cstring>
 #include <functional>
@@ -61,7 +62,7 @@ Admission Receiver::Admit(Frame f)
         return {Status::Stale, {}};
     if (f.wire >= cfg_.modulus || f.count < 1 || f.count > 3 || f.total < f.count)
         return {Status::Invalid, {}};
-    const Sn gap = (f.wire + cfg_.modulus - expected_ % cfg_.modulus) % cfg_.modulus;
+    const Sn gap = ForwardGap(f.wire, expected_, cfg_.modulus);
     if (gap > (cfg_.modulus - 1) / 2)
         return {Status::Stale, {}};
     if (gap >= UINT64_MAX - expected_)
@@ -193,25 +194,18 @@ Status Receiver::Publish(Sn sn, Sn now)
             return Status::Fault;
         try
         {
-            heap_.push_back(sn);
+            PublishReady(heap_, expected_, sn);
         }
         catch (const std::bad_alloc &)
         {
             return StopAt(expected_);
         }
-        std::push_heap(heap_.begin(), heap_.end(), earlier);
         if (!gap_since_)
             gap_since_ = now;
         return Status::Ok;
     }
     // V1 accepts a late hole-filler until a timeout has actually fired.
-    ++expected_;
-    while (!heap_.empty() && heap_.front() == expected_)
-    {
-        std::pop_heap(heap_.begin(), heap_.end(), earlier);
-        heap_.pop_back();
-        ++expected_;
-    }
+    PublishReady(heap_, expected_, sn);
     if (heap_.empty())
     {
         gap_since_.reset();
