@@ -1,12 +1,26 @@
 // Link against the staged V2 static library and use the real pool and factory.
 #include "urma_data_rx_slot.h"
 #include "urma_setting.h"
+#include "ute_sequence.h"
+#ifdef UTE_HAS_POSIX_CODES
+#include "common/ubsocket_errno.h"
+#endif
 #include <cstdio>
 #include <memory>
 
 using namespace ock::ubs::urma;
 int main()
 {
+#ifdef UTE_HAS_POSIX_CODES
+    if (ock::ubs::TransToPosixErrno(ock::ubs::UBS_POSIX_EAGAIN) != EAGAIN ||
+        ock::ubs::TransToPosixErrno(ock::ubs::UBS_POSIX_EINVAL) != EINVAL)
+        return 7;
+    std::puts("PASS: V2 internal EAGAIN/EINVAL translation");
+#endif
+    constexpr uint64_t mod = URMA_SEQ_WIRE_MOD;
+    if (ute::RecoverForward(0, mod - 1, mod) != mod || ute::RecoverForward(mod - 1, mod, mod) ||
+        ute::RecoverForward(mod / 2, 0, mod) || ute::RecoverForward(mod - 1, UINT64_MAX - 1, mod))
+        return 8;
     if (UrmaDataSlotPool::Instance().Init() != 0)
         return 1;
     UrmaSetting::UBS_RX_QUEUE_TYPE = RxQueueType::HEAP;

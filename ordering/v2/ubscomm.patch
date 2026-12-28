@@ -1,0 +1,197 @@
+--- a/src/ubsocket/csrc/core/urma/urma_setting.h
++++ b/src/ubsocket/csrc/core/urma/urma_setting.h
+@@ -62,8 +62,9 @@
+     SHARED,       /* ctrl and data share the ctx send pJetties; default */
+ };
+ 
+-/* rx data slot storage (UBS_RX_QUEUE_TYPE env, string form): "array" | "list" */
++/* rx data slot storage (UBS_RX_QUEUE_TYPE env, string form): "array" | "list" | "heap" */
+ enum class RxQueueType : uint8_t {
++    HEAP = 2,  /* pooled slots with a lazy ready heap */
+     ARRAY = 0, /* per-connection array indexed by (seq_no & mask); lock-free */
+     LIST,      /* sorted linked list of pooled DataSlot nodes; guarded by a per-connection spinlock; default */
+ };
+@@ -136,7 +137,7 @@
+         UBS_TX_MERGE_MAX_IOVCNT; /* merge 模式: writev 的 iov 个数超过此值则跳过 merge 回退 threshold 原始流程; range 1-65536, 默认 128 */
+     static uint32_t
+         UBS_RX_MAX_IN_FLIGHT; /* rx reorder window bound: seq at or beyond consumed + this is rejected (keep > max ctrl msgs per send_buf; the 23-bit wire seq expands into the 64-bit logical space as long as this stays below 2^22) */
+-    /* rx data slot storage from UBS_RX_QUEUE_TYPE: array | list (see RxQueueType). Read once per
++    /* rx data slot storage from UBS_RX_QUEUE_TYPE: array | list | heap (see RxQueueType). Read once per
+      * connection, when UrmaRxOps is created. */
+     static RxQueueType UBS_RX_QUEUE_TYPE;
+     /* per-connection receive memory budget window in MB (UBS_RX_MEM_PER_CONN_MB, default 512).
+--- a/src/ubsocket/csrc/core/urma/urma_setting.cpp
++++ b/src/ubsocket/csrc/core/urma/urma_setting.cpp
+@@ -161,7 +161,7 @@
+     8; /* merge 模式: writev iov 个数下限, 小于则跳过 merge 回退 threshold 原始流程 */
+ uint32_t UrmaSetting::UBS_RX_MAX_IN_FLIGHT =
+     1024; /* rx reorder window bound; must exceed max ctrl msgs per send_buf (cap/alloc_unit) or the overflow path drops events */
+-/* rx data slot storage from UBS_RX_QUEUE_TYPE: array | list; default list */
++/* rx data slot storage from UBS_RX_QUEUE_TYPE: array | list | heap; default list */
+ RxQueueType UrmaSetting::UBS_RX_QUEUE_TYPE = RxQueueType::LIST;
+ uint32_t UrmaSetting::UBS_RX_MEM_PER_CONN_MB =
+     512; /* per-connection receive memory budget window in MB; see UBS_RX_MEM_PER_CONN_MB */
+@@ -261,7 +261,7 @@
+         {"UBS_DIRECT_IO_ENABLE", GlobalSetting::UBS_DIRECT_IO_ENABLE ? "true" : "false"},
+         {"UBS_WRITE_LARGE_THRESHOLD", std::to_string(UBS_WRITE_LARGE_THRESHOLD)},
+         {"UBS_RX_MAX_IN_FLIGHT", std::to_string(UBS_RX_MAX_IN_FLIGHT)},
+-        {"UBS_RX_QUEUE_TYPE", UBS_RX_QUEUE_TYPE == RxQueueType::LIST ? "list" : "array"},
++        {"UBS_RX_QUEUE_TYPE", UBS_RX_QUEUE_TYPE == RxQueueType::HEAP ? "heap" : (UBS_RX_QUEUE_TYPE == RxQueueType::LIST ? "list" : "array")},
+         {ENV_RX_MEM_PER_CONN_MB, std::to_string(UBS_RX_MEM_PER_CONN_MB)},
+         {ENV_RX_MEM_BUDGET_HIGH_WATER, std::to_string(UBS_RX_MEM_BUDGET_HIGH_WATER)},
+         {"UBS_JETTY_POOL_MODE", JettyPoolModeToStr(UBS_JETTY_POOL_MODE)},
+@@ -354,7 +354,7 @@
+                                     {ENV_UBS_TX_PLAN_MODE, false, "threshold|merge|compose|auto"},
+                                     {ENV_URMA_JETTY_POOL_MODE, false, "dedicated|shared|time-shared"},
+                                     {ENV_URMA_CTRL_CHANNEL_MODE, false, "isolated|shared"},
+-                                    {ENV_UBS_RX_QUEUE_TYPE, false, "array|list"},
++                                    {ENV_UBS_RX_QUEUE_TYPE, false, "array|list|heap"},
+                                     {ENV_UBS_FLOW_CONTROL, false, "none|rx_fc|tx_fc|tx_rx_fc"}};
+ 
+     /* str not empty rules: name, required */
+@@ -482,8 +482,8 @@
+                                                            FlowControlMode::NONE;
+     }
+     if (GS::GetEnvAndValidate(ENV_UBS_RX_QUEUE_TYPE, str_env_value)) {
+-        /* StrEnumRule has validated the value is "array" or "list" */
+-        UBS_RX_QUEUE_TYPE = (str_env_value == "list") ? RxQueueType::LIST : RxQueueType::ARRAY;
++        UBS_RX_QUEUE_TYPE = str_env_value == "heap" ? RxQueueType::HEAP :
++                            (str_env_value == "list" ? RxQueueType::LIST : RxQueueType::ARRAY);
+         UBS_VLOG_INFO("UBS_RX_QUEUE_TYPE=%s", str_env_value.c_str());
+     }
+     if (GS::GetEnvAndValidate(ENV_UBS_FC_RX_CREDIT_READ_WRS, int64_env_value,
+--- a/src/ubsocket/csrc/core/urma/tx_rx/urma_data_rx_slot.h
++++ b/src/ubsocket/csrc/core/urma/tx_rx/urma_data_rx_slot.h
+@@ -175,6 +175,15 @@
+      * sequence has none yet. A duplicate sequence gets its existing slot back; nullptr when
+      * the storage is not available or no slot is free. */
+     virtual DataSlot *Insert(uint64_t seq_no) noexcept = 0;
++    virtual DataSlot *Claim(uint64_t sn, bool &duplicate) noexcept
++    {
++        duplicate = false;
++        return Insert(sn);
++    }
++    virtual void Publish(DataSlot &slot) noexcept
++    {
++        slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
++    }
+ 
+     /* First PARKED slot at or after from_seq in array layout (first PARKED slot of the chain
+      * in list layout), or nullptr when no slot is PARKED. */
+--- a/src/ubsocket/csrc/core/urma/tx_rx/urma_data_rx_slot.cpp
++++ b/src/ubsocket/csrc/core/urma/tx_rx/urma_data_rx_slot.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include "urma_data_rx_ops.h"
+ #include "urma_setting.h"
++#include "ute_heap_slot.h"
+ 
+ namespace ock {
+ namespace ubs {
+@@ -22,6 +23,9 @@
+ 
+ SlotQueue *SlotQueue::Create() noexcept
+ {
++    if (UrmaSetting::UBS_RX_QUEUE_TYPE == RxQueueType::HEAP) {
++        return new (std::nothrow) HeapSlotQueue();
++    }
+     if (UrmaSetting::UBS_RX_QUEUE_TYPE == RxQueueType::ARRAY) {
+         return new (std::nothrow) ArraySlotQueue();
+     }
+--- a/src/ubsocket/csrc/core/urma/tx_rx/urma_data_rx_ops.cpp
++++ b/src/ubsocket/csrc/core/urma/tx_rx/urma_data_rx_ops.cpp
+@@ -9,6 +9,7 @@
+  * See the Mulan PSL v2 for more details.
+  */
+ #include "urma_data_rx_ops.h"
++#include "ute_sequence.h"
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -967,8 +968,8 @@
+     };
+ 
+     uint64_t consumed = consume_seq_no_.load(std::memory_order_acquire);
+-    seq_no = RecoverSeqNo(seq_no, consumed);
+-    if (seq_no < consumed) {
++    const auto recovered = ::ute::RecoverForward(seq_no & (URMA_SEQ_WIRE_MOD - 1), consumed, URMA_SEQ_WIRE_MOD);
++    if (!recovered) {
+         auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+         UBS_SLOG_WARN(
+             "Data arrived for a sequence already past the consume cursor so this delivery is treated as stale "
+@@ -980,7 +981,8 @@
+         return UBS_LATER_SEQ;
+     }
+     const uint64_t maxInFlight = static_cast<uint64_t>(UrmaSetting::UBS_RX_MAX_IN_FLIGHT);
+-    if (UNLIKELY(seq_no >= consumed + maxInFlight)) {
++    seq_no = *recovered;
++    if (UNLIKELY(seq_no - consumed >= maxInFlight)) {
+         auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+         UBS_SLOG_ERR("Data arrived beyond the in-flight receive window so the message is dropped without ack and "
+                      "receive stalls with UBS_PREFILL_RX; check send pacing or raise UBS_RX_MAX_IN_FLIGHT. ( "
+@@ -990,7 +992,12 @@
+         return UBS_PREFILL_RX;
+     }
+ 
+-    DataSlot *slot = slots_->Insert(seq_no);
++    bool alreadyClaimed = false;
++    DataSlot *slot = slots_->Claim(seq_no, alreadyClaimed);
++    if (alreadyClaimed) {
++        dropReceivedPage();
++        return UBS_LATER_SEQ;
++    }
+     if (UNLIKELY(slot == nullptr)) {
+         auto *urma_sock = static_cast<UrmaSocket *>(sock.Get());
+         UBS_SLOG_ERR("No slot entry is available for this sequence so the message is dropped without ack and "
+@@ -1054,7 +1061,7 @@
+         if (ubsocket_prof_enabled != 0) {
+             slot->start_read_time = ubsocket_get_timeNs();
+         }
+-        slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
++        slots_->Publish(*slot);
+         static_cast<SocketBase *>(sock.Get())->GetStatistics().UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
+     }
+     if (inline_handoff && UNLIKELY(!static_cast<UrmaSocket *>(sock.Get())->InlineCqeReleaseEnabled())) {
+@@ -1117,7 +1124,7 @@
+         if (ubsocket_prof_enabled != 0) {
+             slot->start_read_time = ubsocket_get_timeNs();
+         }
+-        slot->rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
++        slots_->Publish(*slot);
+     }
+ 
+     /* COMPOSE chains are ungated: their CQE must not return RX credit (nothing was charged). */
+@@ -1883,10 +1890,10 @@
+          * comparing the slot in-flight flag with the seq; 0 would be treated as a
+          * misplaced ack and dropped, leaving send-ring slots never released (hang). */
+         ResponseCtrlMessage(sock, POST_WRITE_COMPOSE, imm_data.ubsocket.buffer_offset, seq_no);
+-        slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
++        slots_->Publish(slot);
+         urma_sock->GetStatistics().UpdateStats(StatCounters::RX_PACKET_COUNT, 1);
+         ReleaseSharedPage(write_imm);
+-        return UBS_OK;
++        return seq_no == consume_seq_no_.load(std::memory_order_acquire) ? UBS_OK : UBS_LATER_SEQ;
+     }
+     auto post_res = PostComposeReads(sock, seq_no, urma_sock, slot, ptr_slices);
+     ReleaseSharedPage(write_imm);
+--- a/src/ubsocket/csrc/core/urma/tx_rx/urma_data_tx_ops.h
++++ b/src/ubsocket/csrc/core/urma/tx_rx/urma_data_tx_ops.h
+@@ -12,6 +12,7 @@
+ #define UBS_COMM_URMA_DATA_TX_OPS_H
+ 
+ #include <cstdint>
++#include "ute_sequence.h"
+ #include <vector>
+ 
+ #include "common/ubsocket_scope_exit.h"
+@@ -147,9 +148,7 @@
+     template <typename Post>
+     urma_status_t PostWithSequence(Post post) noexcept
+     {
+-        const auto status = post();
+-        auto advanceOnSuccess = MakeScopeExit([this] { ++seq_gen_; }, status == URMA_SUCCESS);
+-        return status;
++        return ::ute::PostOne(seq_gen_, post, static_cast<urma_status_t>(URMA_SUCCESS));
+     }
+ 
+     int fd_ = -1;          /* socket file descriptor */

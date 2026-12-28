@@ -13,12 +13,14 @@ class HeapSlotQueue final : public SlotQueue
 {
     using Guard = std::lock_guard<std::mutex>;
     std::mutex mutex_;
+    // A single active message needs neither a bucket array nor a heap allocation.
+    DataSlot *single_ = nullptr;
     // Reuse the existing intrusive link. No hash-node allocation per message.
     std::vector<DataSlot *> buckets_;
     size_t live_ = 0;
     DataSlot **Locate(uint64_t sn) noexcept
     {
-        auto **p = &buckets_[sn & (buckets_.size() - 1)];
+        auto **p = buckets_.empty() ? &single_ : &buckets_[sn & (buckets_.size() - 1)];
         while (*p && (*p)->seq_no != sn)
             p = &(*p)->next;
         return p;
@@ -26,6 +28,11 @@ class HeapSlotQueue final : public SlotQueue
     void Grow()
     {
         std::vector<DataSlot *> next(std::max<size_t>(4, buckets_.size() * 2), nullptr);
+        if (single_)
+        {
+            next[single_->seq_no & (next.size() - 1)] = single_;
+            single_ = nullptr;
+        }
         for (auto *p : buckets_)
         {
             while (p)
@@ -66,7 +73,7 @@ class HeapSlotQueue final : public SlotQueue
         {
             if (sn > expected_ && heap_.capacity() <= live_)
                 heap_.reserve(std::max<size_t>(4, 2 * live_ + 1));
-            if (live_ == buckets_.size())
+            if (single_ || (live_ && live_ == buckets_.size()))
                 Grow();
         }
         catch (const std::bad_alloc &)
@@ -89,7 +96,7 @@ class HeapSlotQueue final : public SlotQueue
             p = new (mem) DataSlot();
         }
         p->seq_no = sn;
-        auto &head = buckets_[sn & (buckets_.size() - 1)];
+        auto &head = buckets_.empty() ? single_ : buckets_[sn & (buckets_.size() - 1)];
         p->next = head;
         head = p;
         ++live_;
@@ -119,6 +126,8 @@ class HeapSlotQueue final : public SlotQueue
             *link = slot.next;
             slot.next = nullptr;
             --live_;
+            if (!live_ && heap_.capacity() > 64)
+                std::vector<uint64_t>().swap(heap_);
         }
         ReleaseSlot(slot);
         Guard guard(mutex_);
@@ -161,12 +170,13 @@ class HeapSlotQueue final : public SlotQueue
             return;
         ::ute::PublishReady(heap_, expected_, sn);
         slot.rx_state.store(URMA_RX_STS_DATA_READY, std::memory_order_release);
-        if (heap_.empty() && live_ == 1 && heap_.capacity() > 64)
-            std::vector<uint64_t>().swap(heap_);
     }
     DataSlot *FindParked(uint64_t from) noexcept override
     {
         Guard guard(mutex_);
+        if (single_ && single_->seq_no >= from &&
+            single_->rx_state.load(std::memory_order_acquire) == URMA_RX_STS_PARKED)
+            return single_;
         DataSlot *first = nullptr;
         for (auto *head : buckets_)
         {
@@ -193,6 +203,12 @@ class HeapSlotQueue final : public SlotQueue
             closed_ = true;
             p = spare_;
             spare_ = nullptr;
+            if (single_)
+            {
+                single_->next = p;
+                p = single_;
+                single_ = nullptr;
+            }
             for (auto *head : buckets_)
             {
                 while (head)

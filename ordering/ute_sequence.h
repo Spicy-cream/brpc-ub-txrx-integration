@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace ute
@@ -35,5 +36,16 @@ template <class Post, class Status> inline Status PostOne(std::uint64_t &next, P
 inline std::uint64_t ForwardGap(std::uint64_t wire, std::uint64_t base, std::uint64_t modulus) noexcept
 {
     return (wire + modulus - base % modulus) % modulus;
+}
+// Arrival only. CQEs may refer to older outstanding work and use V2's original lookup.
+inline std::optional<std::uint64_t> RecoverForward(std::uint64_t wire, std::uint64_t base,
+                                                   std::uint64_t modulus) noexcept
+{
+    if (modulus < 3 || modulus > UINT32_MAX || wire >= modulus)
+        return {};
+    const auto gap = ForwardGap(wire, base, modulus);
+    if (gap > (modulus - 1) / 2 || gap >= UINT64_MAX - base)
+        return {};
+    return base + gap;
 }
 } // namespace ute

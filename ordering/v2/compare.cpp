@@ -111,6 +111,48 @@ void SlotQueue::ReleaseSlot(DataSlot &x) noexcept
     x.rx_state.store(URMA_RX_STS_IDLE);
 }
 
+static void WindowEdges()
+{
+    for (uint64_t mod : {ute::V1, ute::V2, uint64_t{257}})
+    {
+        const uint64_t half = (mod - 1) / 2;
+        CHECK(ute::RecoverForward(0, mod - 1, mod) == mod);
+        CHECK(ute::RecoverForward(half, mod, mod) == mod + half);
+        CHECK(!ute::RecoverForward(half + 1, mod, mod));
+        CHECK(!ute::RecoverForward(mod, 0, mod));
+        CHECK(!ute::RecoverForward(mod - 1, mod, mod));
+        CHECK(!ute::RecoverForward(UINT64_MAX % mod, UINT64_MAX - 1, mod));
+    }
+    HeapSlotQueue queue;
+    // Keep the first slot parked while the index grows and rehashes colliding SNs.
+    auto *first = queue.Insert(0);
+    CHECK(first);
+    first->rx_state.store(URMA_RX_STS_PARKED);
+    for (uint64_t sn = 8; sn <= 128; sn += 8)
+    {
+        auto *slot = queue.Insert(sn);
+        CHECK(slot);
+        slot->rx_state.store(URMA_RX_STS_PARKED);
+    }
+    CHECK(queue.FindParked(0) == first && queue.FindParked(1)->seq_no == 8);
+    for (uint64_t sn = 8; sn <= 128; sn += 8)
+    {
+        auto *slot = queue.Find(sn);
+        CHECK(slot && slot->seq_no == sn);
+        queue.Remove(*slot);
+        CHECK(!queue.Find(sn));
+    }
+    queue.Publish(*first);
+    CHECK(queue.Retire(*first));
+    bool duplicate = false;
+    CHECK(!queue.Claim(0, duplicate) && duplicate);
+    queue.ReleaseAll();
+    HeapSlotQueue single;
+    CHECK(single.Insert(0));
+    single.ReleaseAll();
+    CHECK(!single.Insert(1));
+}
+
 static void Differential()
 {
     using Original = ock::ubs::umq::UmqBufferReceiveQueue;
@@ -238,6 +280,7 @@ static void Bench(RxQueueType mode, const char *label, unsigned width)
 }
 int main()
 {
+    WindowEdges();
     Race();
     Differential();
     std::cout << "queue,width,ns_per_message\n";
