@@ -5,6 +5,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
+#include "gap_deadline.h"
 #include "ute_sequence.h"
 
 namespace ock::ute::ordering {
@@ -18,6 +19,7 @@ constexpr uint32_t HALF = 1u << 31;
 struct Entry {
     std::vector<RxView> views;
     size_t offset = 0;
+    uint64_t admittedNs = 0;
 };
 
 struct SessionWindow {
@@ -39,18 +41,18 @@ struct SessionWindow {
     std::unordered_map<uint64_t, Entry> entries;
     std::vector<uint64_t> heap;
 
-    // Only a missing head needs a gap timer. Pending groups are timed by SendOps.
     void Refresh(uint64_t now, bool advanced)
     {
-        if (advanced)
+        const auto head = entries.find(expected);
+        if (head == entries.end() && heap.empty()) {
             deadline = 0;
-        if (!gapNs || heap.empty() || entries.count(expected))
-            deadline = 0;
-        else if (!deadline)
-            deadline = now > UINT64_MAX - gapNs ? UINT64_MAX : now + gapNs;
+            return;
+        }
+        const auto since = head == entries.end() ? now : head->second.admittedNs;
+        deadline = HeadDeadline(advanced ? 0 : deadline, since, gapNs);
     }
 
-    AcceptStatus Admit(uint32_t wire, uint32_t maxParts)
+    AcceptStatus Admit(uint32_t wire, uint32_t maxParts, uint64_t now)
     {
         if (failed)
             return AcceptStatus::GAP_EXCEEDED;
@@ -68,6 +70,7 @@ struct SessionWindow {
         // can still be reported. Each pending out-of-order SN can push once.
         try {
             Entry pending;
+            pending.admittedNs = now;
             pending.views.reserve(maxParts);
             if (sn != expected && heap.capacity() <= entries.size()) {
                 heap.reserve(std::min<size_t>(capacity, std::max<size_t>(entries.size() + 1, 2 * heap.capacity())));
@@ -77,7 +80,7 @@ struct SessionWindow {
             return AcceptStatus::NO_MEMORY;
         }
         if (sn == expected)
-            deadline = 0;
+            deadline = HeadDeadline(deadline, now, gapNs);
         return AcceptStatus::ACCEPTED;
     }
 
@@ -186,12 +189,12 @@ public:
             s->canRollback = false;
         }
     }
-    AcceptStatus Accept(SessionId id, uint32_t sn, uint64_t) override
+    AcceptStatus Accept(SessionId id, uint32_t sn, uint64_t now) override
     {
         auto &shard = For(id);
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto *s = shard.Find(id);
-        return s ? s->Admit(sn, maxParts_) : AcceptStatus::OUT_OF_WINDOW;
+        return s ? s->Admit(sn, maxParts_, now) : AcceptStatus::OUT_OF_WINDOW;
     }
     void Commit(SessionId id, uint32_t sn, const RxView *views, size_t n, uint64_t now) override
     {

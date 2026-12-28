@@ -89,7 +89,7 @@ delta = (wireSn + M - deliver % M) % M
 | 片 1 | 校验完整覆盖，按 0、1、2 排列视图 | Commit，转为 Ready |
 | 组装结束后又收到片 1 | 按协议处理重复回执 | 索引命中 Duplicate，交付后返回 Stale |
 
-相同身份携带冲突元数据时，引擎调用 Fail。建组失败或重组超时也通过 Fail 结束 Pending。协议负责保存可跨回调使用的引用，原页需立即回挂时先复制正文。
+独立窗口通过 Fail 结束冲突消息。PR #8 的原生接口没有 Fail，协议撤销重组后，窗口保留队首截止时间。协议负责保存可跨回调使用的引用，原页需立即回挂时先复制正文。
 
 ### 4.2 V1 小根堆
 
@@ -176,7 +176,8 @@ sequenceDiagram
 | 事件 | 处理 |
 |---|---|
 | 首次收到越过 expected 的完整消息 | 为当前 expected 建立截止时间。后续乱序到达保持原截止时间 |
-| 补齐当前空洞 | 连续出堆，堆空时取消计时，仍有空洞时为新 expected 计时 |
+| 队首已占位 | 取首次接纳时间加超时与已有截止时间的较早值。重复片保持原值，零超时关闭计时 |
+| 补齐当前空洞 | 连续出堆。新队首已有占位时沿用其接纳时间，缺失时按当前时间计时，无等待项时取消计时 |
 | 定时器到期 | 引擎复查会话代际、expected 和截止时间，仍匹配时在缺口处记录失败 |
 | 消息失败 | 例如 102 失败，先交付 100、101，然后报告对应错误。清理 102 起的缓存及协议残组 |
 | 收到 FIN | 固定排他上界，既有数据继续补齐并交付。deliver 到达上界且无失败时报告 EOF。冲突上界或已知消息越界时报告协议错误 |
@@ -186,11 +187,12 @@ sequenceDiagram
 
 | 设计能力 | 仓库实现与接入工作 |
 |---|---|
-| 票据与发送结算 | [Sender](ordering/ordering.h) 的 Reserve、Resolve 对应预留、确认、撤销和未知结果 |
-| 消息占位与发布 | [Receiver](ordering/ordering.cpp) 的 Begin、Commit、CommitChain 和 [PublishReady](ordering/ute_sequence.h) 复用 V1 重排逻辑 |
-| 批量交付 | Batch 对应 Fetch，AcceptBatch 对应整批 Consume。独立库的 Consume 按字节读取，UTE 接入使用批量接口 |
-| 分片和计时 | UTE 由 ProtocolOps 组装分片，窗口接收 CommitChain。独立库 Fragment 用于回放。引擎接入空洞截止时间查询 |
-| 32 位 SN | 扩展 RecoverForward 当前的模数上限，覆盖完整的 2³² 模数和半圈边界 |
+| 原生窗口 | `src/ute/ordering/txrx_reorder.cpp` 实现 PR #8 的 `txrx::IReorderWindow`，通过 MakeTxRxReorder 创建 |
+| 发送 | AllocSn 分配线序号，RollbackSn 撤销最后一次可回退的分配 |
+| 接收 | Accept 占位，Commit 发布完整消息，Fetch 按视图消费。协议持有页引用，Clear 清理窗口 |
+| 独立窗口 | `src/ute/ordering/reorder_window.cpp` 提供带代际的票据、Fetch/Consume、Fail、Fin 和 CheckTimeout。第 6 节的失败边界与 FIN 用例在此验证 |
+
+原生窗口通过 GapDeadlineNs 暴露截止时间。PR #8 在 Commit 后刷新计时器。若首组分片冲突导致协议取消重组计时器，且前后均无 Commit，引擎需要在 Accept 后注册队首计时或由调度器查询截止时间。静默用例验证截止时间可查询及显式 Abort 后的资源回收。
 
 ### 组合验收
 
@@ -206,4 +208,4 @@ sequenceDiagram
 | 关闭后迟到完成、旧计时器、延迟 ReleaseRx | 旧代资源各自结算，新会话游标保持原值 |
 | 4 万连接、约 1000 活跃 | 分别记录空闲和活跃 RSS、堆峰值、持页字节、吞吐、CPU、P99 和 P999 |
 
-关联材料见 [UTE-v11 设计冲突复核与接口对齐](ute-v11-design-review-and-reorder-alignment.md) 和 [独立库构建与测试](ordering/README.md)。
+联调构建和异常用例见仓库根目录下的 `test/ute/ordering/README.md`。

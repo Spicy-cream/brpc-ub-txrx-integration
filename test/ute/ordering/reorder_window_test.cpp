@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "ute/ordering/txrx_reorder.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -49,17 +50,37 @@ TEST_F(Ordering, GapDeadlineAndPendingProtocolTimer)
     Put(3, 9);
     EXPECT_EQ(w->GapDeadlineNs(), 12u);
     auto a = w->Accept(0, 10);
-    EXPECT_FALSE(w->GapDeadlineNs());
-    EXPECT_EQ(w->CheckTimeout(12), Status::Again);
-    ASSERT_EQ(w->Commit(a.key, &v, 1, 13), Status::Ok);
-    ASSERT_EQ(w->GapDeadlineNs(), 23u);
+    EXPECT_EQ(w->GapDeadlineNs(), 12u);
+    EXPECT_EQ(w->CheckTimeout(11), Status::Again);
+    ASSERT_EQ(w->Commit(a.key, &v, 1, 11), Status::Ok);
+    ASSERT_EQ(w->GapDeadlineNs(), 21u);
+    EXPECT_EQ(w->CheckTimeout(20), Status::Again);
+    EXPECT_EQ(w->CheckTimeout(21), Status::Ok);
     EXPECT_EQ(w->CheckTimeout(22), Status::Again);
-    EXPECT_EQ(w->CheckTimeout(23), Status::Ok);
-    EXPECT_EQ(w->CheckTimeout(24), Status::Again);
     auto b = w->Fetch(4);
     ASSERT_EQ(b.messages.size(), 1u);
     ASSERT_EQ(w->Consume(b.messages[0]->key, 1), Status::Ok);
     EXPECT_EQ(w->Fetch(4).error, ETIMEDOUT);
+}
+TEST_F(Ordering, PendingWithoutTraffic)
+{
+    ASSERT_EQ(w->Accept(0, 5).status, Status::Ok);
+    EXPECT_NE(w->Accept(0, 12).status, Status::Ok);
+    EXPECT_EQ(w->GapDeadlineNs(), 15u);
+    EXPECT_EQ(w->CheckTimeout(14), Status::Again);
+    EXPECT_EQ(w->CheckTimeout(15), Status::Ok);
+    EXPECT_EQ(w->Fetch(1).error, ETIMEDOUT);
+    EXPECT_EQ(w->CheckTimeout(16), Status::Again);
+}
+TEST_F(Ordering, PendingHeadKeepsAdmissionTime)
+{
+    auto a = w->Accept(1, 4);
+    Put(0, 10);
+    EXPECT_EQ(w->GapDeadlineNs(), 14u);
+    ASSERT_EQ(w->Commit(a.key, &v, 1, 13), Status::Ok);
+    EXPECT_FALSE(w->GapDeadlineNs());
+    ASSERT_EQ(w->Accept(2, UINT64_MAX - 3).status, Status::Ok);
+    EXPECT_EQ(w->GapDeadlineNs(), UINT64_MAX);
 }
 TEST_F(Ordering, FinBeforeWrapAndDuplicate)
 {

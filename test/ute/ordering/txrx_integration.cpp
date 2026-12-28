@@ -154,6 +154,51 @@ void CloseAndTimeout()
     std::puts("PASS engine close ownership and gap timer");
 }
 
+// An inconsistent fragment count makes SendOps drop its group and cancel
+// the group timer. The ordering admission must still have a finite lifetime.
+void ConflictingFragments(bool laterMessageFirst, bool silent = false)
+{
+    Endpoint ep;
+    auto inject = [&](FrameType type, uint32_t sn, uint16_t parts, uint32_t index) {
+        auto b = MakeFrameBuf(ep.h.mem, type, sn, parts, index, {'X'});
+        auto disp = ep.h.engine->OnFrame(1, {{900, 1}, b, b.used, 0, false, true, 0});
+        if (disp == FrameDisp::REPOST_PAGE)
+            ep.h.mem.Free(b);
+    };
+    if (laterMessageFirst)
+        inject(FrameType::SMALL_DATA, 2, 0, 2);
+    const auto start = ep.h.clock.now.load();
+    ep.h.clock.now += 5;
+    inject(FrameType::SEND_FRAGMENT, 1, 2, 0);
+    const auto deadline = ep.window->GapDeadlineNs(1);
+    CHECK(deadline == start + (laterMessageFirst ? 0 : 5) + ProtocolConfig{}.defaultGapTimeoutNs);
+    inject(FrameType::SEND_FRAGMENT, 1, 3, 1);
+    ep.h.clock.now += 20;
+    if (silent) {
+        // No Commit to arm the engine timer. Verify the deadline remains
+        // observable to a scheduler and explicit abort releases the session.
+        ep.h.clock.now = deadline;
+        CHECK(ep.window->GapDeadlineNs(1) == deadline);
+        ep.h.engine->Close(1, CloseMode::ABORT, -ETIMEDOUT);
+        CHECK(ep.window->GapDeadlineNs(1) == 0);
+        CHECK(ep.h.sink->delivered.empty() && ep.h.mem.blocks.empty());
+        return;
+    }
+    if (!laterMessageFirst)
+        inject(FrameType::SMALL_DATA, 2, 0, 2);
+    CHECK(ep.window->GapDeadlineNs(1) == deadline);
+    CHECK(ep.h.sink->delivered.empty());
+    ep.h.clock.now = deadline - 1;
+    ep.h.rxw->Timers()->FireExpired(deadline - 1);
+    CHECK(ep.h.obs->fatalCalls == 0);
+    ep.h.clock.now = deadline;
+    ep.h.rxw->Timers()->FireExpired(deadline);
+    ep.h.rxw->Timers()->FireExpired(deadline + 1);
+    CHECK(ep.h.obs->fatalCalls == 1 && ep.h.obs->lastKind == FaultKind::GAP_TIMEOUT);
+    CHECK(ep.h.sink->delivered.empty() && ep.h.mem.blocks.empty());
+    CHECK(ep.window->GapDeadlineNs(1) == 0);
+}
+
 void Contract()
 {
     auto w = MakeTxRxReorder();
@@ -181,6 +226,10 @@ void Contract()
     a.join();
     b.join();
     c.join();
+    w->Init(77, 4, 0);
+    CHECK(w->Accept(77, 1, 1) == Accept::ACCEPTED);
+    CHECK(w->GapDeadlineNs(77) == 0);
+    w->Clear(77);
     w->Init(1, 4, 5);
     CHECK(w->AllocSn(1) == 1);
     CHECK(w->AllocSn(1) == 2);
@@ -199,6 +248,10 @@ void Contract()
 } // namespace
 int main()
 {
+    ConflictingFragments(false);
+    ConflictingFragments(true);
+    ConflictingFragments(false, true);
+    std::puts("PASS conflicting fragment counts before and after a later message");
     Contract();
     Loopback();
     CloseAndTimeout();

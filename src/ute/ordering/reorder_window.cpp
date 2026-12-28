@@ -1,5 +1,6 @@
 #include <cerrno>
 #include <unordered_map>
+#include "gap_deadline.h"
 #include "i_reorder_window.h"
 #include "ute_sequence.h"
 
@@ -15,7 +16,11 @@ class Window final : public IReorderWindow {
     bool reserved_ = false, frozen_ = false;
 
     // A null payload is a pending protocol transaction.
-    std::unordered_map<uint64_t, std::shared_ptr<const Message>> entries_;
+    struct Entry {
+        uint64_t admittedNs;
+        std::shared_ptr<const Message> message;
+    };
+    std::unordered_map<uint64_t, Entry> entries_;
     std::vector<uint64_t> heap_;
     uint64_t deliver_ = 0, expected_ = 0;
     size_t offered_ = 0;
@@ -31,17 +36,17 @@ class Window final : public IReorderWindow {
     {
         return !closed_ && reserved_ && Matches(t.key) && t.attempt == attempt_ && t.key.sn == nextTx_;
     }
-    // Pending head has its own reassembly timer. FIN and failure can expose
-    // a missing prefix even if there are no later payloads left in the heap.
+    // FIN and failure can expose a missing prefix even with an empty heap.
     void UpdateGap(uint64_t now, bool advanced = false)
     {
-        if (advanced)
+        const auto head = entries_.find(expected_);
+        const bool waiting = head != entries_.end() || !heap_.empty() || (end_ && *end_ > expected_) ||
+                             (failure_ && *failure_ > expected_);
+        if (!cfg_.gapNs || !waiting || (failure_ && *failure_ <= expected_)) {
             deadline_.reset();
-        bool evidence = (!heap_.empty() || (end_ && *end_ > expected_) || (failure_ && *failure_ > expected_));
-        if (!cfg_.gapNs || !evidence || entries_.count(expected_) || (failure_ && *failure_ <= expected_)) {
-            deadline_.reset();
-        } else if (!deadline_) {
-            deadline_ = now > UINT64_MAX - cfg_.gapNs ? UINT64_MAX : now + cfg_.gapNs;
+        } else {
+            const auto since = head == entries_.end() ? now : head->second.admittedNs;
+            deadline_ = HeadDeadline(advanced ? 0 : deadline_.value_or(0), since, cfg_.gapNs);
         }
     }
 
@@ -122,7 +127,7 @@ public:
         if ((end_ && sn >= *end_) || (failure_ && sn >= *failure_))
             return {Status::Fault};
         try {
-            if (!entries_.try_emplace(sn).second)
+            if (!entries_.try_emplace(sn, Entry{now, {}}).second)
                 return {Status::Duplicate};
         } catch (const std::bad_alloc &) {
             return {Status::NoMemory};
@@ -140,7 +145,7 @@ public:
         auto it = entries_.find(key.sn);
         if (it == entries_.end())
             return Status::Stale;
-        if (it->second)
+        if (it->second.message)
             return Status::Duplicate;
         if (!views || !count || count > cfg_.maxViews)
             return Status::Invalid;
@@ -170,7 +175,7 @@ public:
             const auto before = expected_;
             // PublishReady can allocate only on the out-of-order push.
             ::ute::PublishReady(heap_, expected_, key.sn);
-            it->second = std::move(m);
+            it->second.message = std::move(m);
             UpdateGap(now, before != expected_);
         } catch (const std::bad_alloc &) {
             return Status::NoMemory;
@@ -203,7 +208,7 @@ public:
         try {
             b.messages.reserve(n);
             for (size_t i = 0; i < n; ++i)
-                b.messages.push_back(entries_.at(deliver_ + i));
+                b.messages.push_back(entries_.at(deliver_ + i).message);
         } catch (const std::bad_alloc &) {
             return {Status::NoMemory, {}};
         }

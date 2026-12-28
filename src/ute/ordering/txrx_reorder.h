@@ -1,4 +1,5 @@
 #pragma once
+#if __has_include("ute/txrx/contracts/txrx_interfaces.h")
 #include <memory>
 #include "ute/txrx/contracts/txrx_interfaces.h"
 
@@ -7,3 +8,4 @@ namespace ock::ute::ordering {
 // must agree on the initial wire SN. The PR #8 fixture starts at 1.
 std::unique_ptr<txrx::IReorderWindow> MakeTxRxReorder(uint32_t maxFragGroups = 4, uint32_t firstSn = 1);
 } // namespace ock::ute::ordering
+#endif
