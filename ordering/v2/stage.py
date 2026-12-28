@@ -13,7 +13,7 @@ PATCH = HERE / "ubscomm.patch"
 FILES = [CORE / name for name in (
     "urma_setting.h", "urma_setting.cpp", "tx_rx/urma_data_rx_slot.h",
     "tx_rx/urma_data_rx_slot.cpp", "tx_rx/urma_data_rx_ops.cpp", "tx_rx/urma_data_tx_ops.h")]
-HEADERS = [HERE / "ute_heap_slot.h", HERE.parent / "ute_sequence.h"]
+HEADERS = [HERE / "ute_heap_slot.h", HERE.parents[1] / "src/ute/ordering/ute_sequence.h"]
 
 
 def fingerprint(root):

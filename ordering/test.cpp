@@ -232,5 +232,6 @@ int main()
     Replay(V1);
     Replay(V2);
     Replay(257);
-    std::cout << "PASS: TX, READ, fragments, faults and 192000 replayed messages\n";
+    Replay(1ULL << 32);
+    std::cout << "PASS: TX, READ, fragments, faults and 256000 replayed messages\n";
 }

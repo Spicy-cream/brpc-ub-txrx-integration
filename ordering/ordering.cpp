@@ -44,7 +44,7 @@ Status Sender::Resolve(Ticket t, Post post)
 
 Receiver::Receiver(Session s, Config c, Sn first) : session_(s), cfg_(c), expected_(first), cursor_(first)
 {
-    if (c.modulus < 3 || c.modulus > UINT32_MAX || c.capacity == 0 || c.capacity - 1 > (c.modulus - 1) / 2 ||
+    if (c.modulus < 3 || c.modulus > (1ULL << 32) || c.capacity == 0 || c.capacity - 1 > (c.modulus - 1) / 2 ||
         c.max_gap >= c.capacity || first == UINT64_MAX)
         throw std::invalid_argument("invalid sequence window");
 }
