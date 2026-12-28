@@ -1,0 +1,9 @@
+#pragma once
+#include <memory>
+#include "ute/txrx/contracts/txrx_interfaces.h"
+
+namespace ock::ute::ordering {
+// One instance per engine. Pass the engine's maxFragGroups; each peer
+// must agree on the initial wire SN. The PR #8 fixture starts at 1.
+std::unique_ptr<txrx::IReorderWindow> MakeTxRxReorder(uint32_t maxFragGroups = 4, uint32_t firstSn = 1);
+} // namespace ock::ute::ordering
