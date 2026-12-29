@@ -1,6 +1,7 @@
-// dev_110 globs all .cpp files even before the TX/RX contracts land.
+// Build the native adapter only in a checkout with TX/RX contracts.
 #if __has_include("ute/txrx/contracts/txrx_interfaces.h")
 #include "txrx_reorder.h"
+#include "ute/txrx/protocol/txrx_wire_frame.h"
 #include <array>
 #include <mutex>
 #include <stdexcept>
@@ -13,7 +14,16 @@ namespace {
 using txrx::RxView;
 using txrx::SessionId;
 using AcceptStatus = txrx::IReorderWindow::AcceptStatus;
-constexpr uint32_t HALF = 1u << 31;
+// The largest 24-bit value is reserved for control. Extended RX positions
+// count business messages only, so the predecessor of zero is CONTROL_SN - 1.
+constexpr uint32_t MODULUS = txrx::UBS_CTRL_CONTROL_SN;
+constexpr uint32_t MAX_FORWARD = (MODULUS - 1) / 2;
+static_assert(MODULUS == txrx::IMM_USER_DATA_MASK);
+
+uint32_t Successor(uint32_t sn)
+{
+    return sn + 1 == MODULUS ? 0 : sn + 1;
+}
 
 // Descriptors borrow the engine's rxHolds_. Only ProtocolEngine releases pages.
 struct Entry {
@@ -43,11 +53,12 @@ struct SessionWindow {
 
     void Refresh(uint64_t now, bool advanced)
     {
-        const auto head = entries.find(expected);
-        if (head == entries.end() && heap.empty()) {
+        // Pending entries beyond a missing head are not in the ready heap yet.
+        if (entries.size() == expected - deliver) {
             deadline = 0;
             return;
         }
+        const auto head = entries.find(expected);
         const auto since = head == entries.end() ? now : head->second.admittedNs;
         deadline = HeadDeadline(advanced ? 0 : deadline, since, gapNs);
     }
@@ -56,8 +67,10 @@ struct SessionWindow {
     {
         if (failed)
             return AcceptStatus::GAP_EXCEEDED;
-        const uint32_t delta = wire - static_cast<uint32_t>(deliver);
-        if (delta > HALF)
+        if (wire >= MODULUS)
+            return AcceptStatus::GAP_EXCEEDED;
+        const auto delta = ::ute::ForwardGap(wire, deliver, MODULUS);
+        if (delta > MAX_FORWARD)
             return AcceptStatus::OUT_OF_WINDOW;
         // PR #8 silently drops OUT_OF_WINDOW. A future gap outside the
         // negotiated window requires a terminal response instead.
@@ -79,8 +92,7 @@ struct SessionWindow {
         } catch (const std::bad_alloc &) {
             return AcceptStatus::NO_MEMORY;
         }
-        if (sn == expected)
-            deadline = HeadDeadline(deadline, now, gapNs);
+        deadline = HeadDeadline(deadline, now, gapNs);
         return AcceptStatus::ACCEPTED;
     }
 
@@ -88,10 +100,10 @@ struct SessionWindow {
     {
         if (failed)
             return;
-        const uint32_t delta = wire - static_cast<uint32_t>(deliver);
-        if (delta > HALF)
+        const auto position = ::ute::RecoverForward(wire, deliver, MODULUS);
+        if (!position)
             return;
-        const uint64_t sn = deliver + delta;
+        const uint64_t sn = *position;
         auto it = entries.find(sn);
         if (it == entries.end() || !views || !n || n > maxParts) {
             // Trigger the existing gap fault path on RefreshGapTimer.
@@ -149,12 +161,14 @@ class TxRxReorder final : public txrx::IReorderWindow {
 public:
     TxRxReorder(uint32_t parts, uint32_t first) : maxParts_(parts), first_(first)
     {
+        if (first >= MODULUS)
+            throw std::invalid_argument("reserved or invalid initial sequence");
         if (!parts || parts > UINT16_MAX)
             throw std::invalid_argument("invalid fragment limit");
     }
     void Init(SessionId id, uint32_t depth, uint64_t timeout) override
     {
-        if (!id || !depth || depth >= HALF)
+        if (!id || !depth || depth > MAX_FORWARD + 1)
             throw std::invalid_argument("invalid session or RX depth");
         auto &shard = For(id);
         std::lock_guard<std::mutex> lock(shard.mutex);
@@ -177,14 +191,16 @@ public:
         if (!s)
             return 0;
         s->canRollback = true;
-        return s->next++;
+        const auto sn = s->next;
+        s->next = Successor(sn);
+        return sn;
     }
     void RollbackSn(SessionId id, uint32_t sn) override
     {
         auto &shard = For(id);
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto *s = shard.Find(id);
-        if (s && s->canRollback && s->next == sn + 1u) {
+        if (s && s->canRollback && sn < MODULUS && s->next == Successor(sn)) {
             s->next = sn;
             s->canRollback = false;
         }

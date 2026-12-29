@@ -40,7 +40,8 @@ class Window final : public IReorderWindow {
     void UpdateGap(uint64_t now, bool advanced = false)
     {
         const auto head = entries_.find(expected_);
-        const bool waiting = head != entries_.end() || !heap_.empty() || (end_ && *end_ > expected_) ||
+        // Only the contiguous prefix [deliver_, expected_) can wait for Fetch indefinitely.
+        const bool waiting = entries_.size() > expected_ - deliver_ || (end_ && *end_ > expected_) ||
                              (failure_ && *failure_ > expected_);
         if (!cfg_.gapNs || !waiting || (failure_ && *failure_ <= expected_)) {
             deadline_.reset();
@@ -132,8 +133,7 @@ public:
         } catch (const std::bad_alloc &) {
             return {Status::NoMemory};
         }
-        if (sn == expected_)
-            UpdateGap(now);
+        UpdateGap(now);
         return {Status::Ok, {session_, sn}};
     }
     Status Commit(Key key, const RxView *views, size_t count, uint64_t now) override

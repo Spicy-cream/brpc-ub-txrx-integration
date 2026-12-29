@@ -35,6 +35,7 @@ TEST_F(Ordering, TicketRetryPartialAndUnknown)
     EXPECT_EQ(w->RollbackSn(t), Status::Ok);
     auto retry = w->AllocSn(S.id).ticket;
     EXPECT_EQ(t.key.sn, retry.key.sn);
+    EXPECT_EQ(w->RollbackSn(t), Status::Stale);
     EXPECT_EQ(w->ConfirmSn(t), Status::Stale);
     ASSERT_EQ(w->ConfirmSn(retry), Status::Ok);
     EXPECT_EQ(w->RollbackSn(retry), Status::Stale);
@@ -61,6 +62,40 @@ TEST_F(Ordering, GapDeadlineAndPendingProtocolTimer)
     ASSERT_EQ(b.messages.size(), 1u);
     ASSERT_EQ(w->Consume(b.messages[0]->key, 1), Status::Ok);
     EXPECT_EQ(w->Fetch(4).error, ETIMEDOUT);
+}
+TEST_F(Ordering, DelayedRollbackAfterSameSnRetry)
+{
+    const auto old = w->AllocSn(S.id).ticket;
+    ASSERT_EQ(w->RollbackSn(old), Status::Ok);
+    const auto retry = w->AllocSn(S.id).ticket;
+    ASSERT_EQ(old.key.sn, retry.key.sn);
+    ASSERT_NE(old.attempt, retry.attempt);
+    EXPECT_EQ(w->RollbackSn(old), Status::Stale);
+    EXPECT_EQ(w->AllocSn(S.id).status, Status::Busy);
+    ASSERT_EQ(w->ConfirmSn(retry), Status::Ok);
+    EXPECT_EQ(w->AllocSn(S.id).ticket.key.sn, old.key.sn + 1);
+}
+TEST_F(Ordering, PendingBeyondReadyPrefix)
+{
+    Put(0, 1);
+    ASSERT_FALSE(w->GapDeadlineNs());
+    const auto future = w->Accept(2, 3);
+    ASSERT_EQ(future.status, Status::Ok);
+    const auto batch = w->Fetch(4);
+    ASSERT_EQ(batch.messages.size(), 1u);
+    ASSERT_EQ(w->Consume(batch.messages.front()->key, 1), Status::Ok);
+    ASSERT_EQ(w->GapDeadlineNs(), 13u);
+    ASSERT_EQ(w->CheckTimeout(13), Status::Ok);
+    EXPECT_EQ(w->Commit(future.key, &v, 1, 14), Status::Stale);
+    EXPECT_EQ(w->Fetch(1).error, ETIMEDOUT);
+}
+TEST_F(Ordering, FuturePendingWithoutCommit)
+{
+    ASSERT_EQ(w->Accept(2, 5).status, Status::Ok);
+    EXPECT_EQ(w->GapDeadlineNs(), 15u);
+    EXPECT_EQ(w->Accept(2, 9).status, Status::Duplicate);
+    EXPECT_EQ(w->CheckTimeout(15), Status::Ok);
+    EXPECT_EQ(w->Fetch(1).error, ETIMEDOUT);
 }
 TEST_F(Ordering, PendingWithoutTraffic)
 {
