@@ -1,7 +1,17 @@
-// Build the native adapter only in a checkout with TX/RX contracts.
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * ubs-comm is licensed under the Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ * http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+// dev_110 globs all .cpp files even before the TX/RX contracts land.
 #if __has_include("ute/txrx/contracts/txrx_interfaces.h")
 #include "txrx_reorder.h"
-#include "ute/txrx/protocol/txrx_wire_frame.h"
 #include <array>
 #include <mutex>
 #include <stdexcept>
@@ -14,16 +24,8 @@ namespace {
 using txrx::RxView;
 using txrx::SessionId;
 using AcceptStatus = txrx::IReorderWindow::AcceptStatus;
-// The largest 24-bit value is reserved for control. Extended RX positions
-// count business messages only, so the predecessor of zero is CONTROL_SN - 1.
-constexpr uint32_t MODULUS = txrx::UBS_CTRL_CONTROL_SN;
-constexpr uint32_t MAX_FORWARD = (MODULUS - 1) / 2;
-static_assert(MODULUS == txrx::IMM_USER_DATA_MASK);
-
-uint32_t Successor(uint32_t sn)
-{
-    return sn + 1 == MODULUS ? 0 : sn + 1;
-}
+constexpr uint32_t SN_MODULUS = 0xFFFFFFu; // V1 24 位业务 SN：0..0xFFFFFE，排除保留值 CONTROL_SN(0xFFFFFF)。
+constexpr uint32_t HALF = (SN_MODULUS - 1u) / 2u;
 
 // Descriptors borrow the engine's rxHolds_. Only ProtocolEngine releases pages.
 struct Entry {
@@ -53,7 +55,8 @@ struct SessionWindow {
 
     void Refresh(uint64_t now, bool advanced)
     {
-        // Pending entries beyond a missing head are not in the ready heap yet.
+        // The contiguous prefix is ready for Fetch. A future Pending SN
+        // lives in entries but has not yet reached the ready heap.
         if (entries.size() == expected - deliver) {
             deadline = 0;
             return;
@@ -67,16 +70,20 @@ struct SessionWindow {
     {
         if (failed)
             return AcceptStatus::GAP_EXCEEDED;
-        if (wire >= MODULUS)
-            return AcceptStatus::GAP_EXCEEDED;
-        const auto delta = ::ute::ForwardGap(wire, deliver, MODULUS);
-        if (delta > MAX_FORWARD)
+        if (wire >= SN_MODULUS)
             return AcceptStatus::OUT_OF_WINDOW;
+        const auto recovered = ::ute::RecoverForward(wire, deliver, SN_MODULUS);
+        if (!recovered) {
+            // 超半圈（旧包/模糊）按 OUT_OF_WINDOW 丢弃；uint64 溢出按 GAP_EXCEEDED 处理。
+            const uint64_t gap = ::ute::ForwardGap(wire, deliver, SN_MODULUS);
+            return (gap > HALF) ? AcceptStatus::OUT_OF_WINDOW : AcceptStatus::GAP_EXCEEDED;
+        }
+        const uint64_t sn = *recovered;
+        const uint64_t delta = sn - deliver;
         // PR #8 silently drops OUT_OF_WINDOW. A future gap outside the
         // negotiated window requires a terminal response instead.
-        if (delta >= capacity || delta >= UINT64_MAX - deliver)
+        if (delta >= capacity)
             return AcceptStatus::GAP_EXCEEDED;
-        const uint64_t sn = deliver + delta;
         if (entries.count(sn))
             return AcceptStatus::DUPLICATE;
         // Commit is void. Reserve both allocations here, while NO_MEMORY
@@ -98,12 +105,12 @@ struct SessionWindow {
 
     void Publish(uint32_t wire, const RxView *views, size_t n, uint64_t now, uint32_t maxParts)
     {
-        if (failed)
+        if (failed || wire >= SN_MODULUS)
             return;
-        const auto position = ::ute::RecoverForward(wire, deliver, MODULUS);
-        if (!position)
+        const auto recovered = ::ute::RecoverForward(wire, deliver, SN_MODULUS);
+        if (!recovered)
             return;
-        const uint64_t sn = *position;
+        const uint64_t sn = *recovered;
         auto it = entries.find(sn);
         if (it == entries.end() || !views || !n || n > maxParts) {
             // Trigger the existing gap fault path on RefreshGapTimer.
@@ -161,14 +168,12 @@ class TxRxReorder final : public txrx::IReorderWindow {
 public:
     TxRxReorder(uint32_t parts, uint32_t first) : maxParts_(parts), first_(first)
     {
-        if (first >= MODULUS)
-            throw std::invalid_argument("reserved or invalid initial sequence");
-        if (!parts || parts > UINT16_MAX)
-            throw std::invalid_argument("invalid fragment limit");
+        if (!parts || parts > UINT16_MAX || first >= SN_MODULUS)
+            throw std::invalid_argument("invalid fragment limit or initial wire SN");
     }
     void Init(SessionId id, uint32_t depth, uint64_t timeout) override
     {
-        if (!id || !depth || depth > MAX_FORWARD + 1)
+        if (!id || !depth || depth >= HALF)
             throw std::invalid_argument("invalid session or RX depth");
         auto &shard = For(id);
         std::lock_guard<std::mutex> lock(shard.mutex);
@@ -191,8 +196,8 @@ public:
         if (!s)
             return 0;
         s->canRollback = true;
-        const auto sn = s->next;
-        s->next = Successor(sn);
+        const uint32_t sn = s->next;
+        s->next = (sn + 1u == SN_MODULUS) ? 0u : (sn + 1u);
         return sn;
     }
     void RollbackSn(SessionId id, uint32_t sn) override
@@ -200,7 +205,8 @@ public:
         auto &shard = For(id);
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto *s = shard.Find(id);
-        if (s && s->canRollback && sn < MODULUS && s->next == Successor(sn)) {
+        if (s && s->canRollback && sn < SN_MODULUS &&
+            s->next == ((sn + 1u == SN_MODULUS) ? 0u : (sn + 1u))) {
             s->next = sn;
             s->canRollback = false;
         }

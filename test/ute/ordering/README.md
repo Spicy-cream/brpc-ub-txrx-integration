@@ -1,6 +1,6 @@
 # UTE 保序窗口与 TX/RX 联调
 
-基线为 [dev_110 80f18eed](https://gitcode.com/lingxintongqu/ubscomm/commit/80f18eed9b07b08d32518c269ce816332b7b7b20)。直接使用该版本内的 TX/RX、线协议和回归夹具。
+基线为 [dev_110 ce268f2a](https://gitcode.com/lingxintongqu/ubscomm/commit/ce268f2a94a9114c4308b4a46e8d26fc82bd0789)。直接使用该版本内的 TX/RX、线协议和回归夹具。
 
 ## 构建
 
@@ -45,18 +45,17 @@ ock::ute::txrx::ProtocolEngine engine(config, deps);
 
 | CTest 项目 | 运行内容 |
 |---|---|
-| Ordering.* | 独立窗口的票据、超时、乱序与重放测试 |
+| reorder_window_test | 独立窗口的票据、超时、乱序与重放测试 |
 | upstream_regressions | 运行基线自带回归，保留其 FakeReorder |
 | ordering_loopback | 复用外部测试夹具，重新构造真实 ProtocolEngine 并注入本模块。两个引擎交换实际编码帧，模拟设备投递和完成，校验正文、乱序、重复、24 位业务序号回绕、分片续投、回执、超时、关闭和句柄结算。另测三个并发会话及同分区竞争 |
 
-回环使用 基线自带的模拟 UBP、流控、内存池、vJetty、时钟及上层接收端。真实 URMA 设备、多机 RPC、Adapter PR 和系统级吞吐时延需单独验证。
+回环使用主干的 ProtocolEngine、VJettyRefFacade、流控和内存池。设备投递、段注册、流控 Session、时钟和上层接收端使用测试替身。真实 URMA 设备、多机 RPC、Adapter PR 和系统级吞吐时延需单独验证。
 
 ## 异常回归
 
-- CrossJetty 使用模拟池分配队列 100、101、102，再将 100 的代次升至 2。通过真实 ProtocolEngine 发送四条消息，注入乱序、跨队列重复和迟到帧，检查交付序号、正文和页归还。
+- CrossJetty 让两个竞争会话借走已归还的槽位，验证同一会话先后使用三条不同队列，再借回第一条队列。通过真实 ProtocolEngine 发送四条消息，注入乱序、跨队列重复和迟到帧，检查交付序号、正文、页归还、空闲槽数和引用计数下溢。
 - WireBoundary 检查保留码、末位撤销、回绕后迟到帧和窗口上界。Loopback 保留实际 IMM，验证跨回绕的分片续投与回执。
 - 超前 Pending 首次占位即计时。重复片不延期，已就绪但尚未取走的数据不触发超时。独立窗口另测同号重试的迟到票据和超时后迟到提交。
-
 - 同一 SN 的总片数从 2 变为 3。后续完整消息先到或后到时，队首保持最早截止时间，超时只触发一次 GAP_TIMEOUT，检查零越序和零残留页。
 - 全程没有完整消息时，独立窗口执行 CheckTimeout。当前引擎仅在 Commit 后刷新计时器，原生测试检查截止时间并显式 Abort。
 - UBS_ENABLE_ASAN 同时开启 ASan 和 UBSan。UBS_ENABLE_TSAN 使用独立构建目录。两者互斥，覆盖窗口、引擎和测试程序。

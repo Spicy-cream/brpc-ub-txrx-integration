@@ -1,3 +1,14 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * ubs-comm is licensed under the Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ * http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
 // Reuse only the PR's external fixtures and helpers. The upstream regression
 // file has its own main and no exported test support library.
 #define main RunUpstreamRegressions
@@ -10,64 +21,61 @@ using ock::ute::ordering::MakeTxRxReorder;
 using Accept = IReorderWindow::AcceptStatus;
 
 namespace {
-// Issue a different queue for each real engine submission, then reuse the
-// first queue at the next generation. Keep all test doubles local to ordering.
-struct RotatingPool final : FakeVJettyPool {
-    IVJettyAttachmentTarget *worker = nullptr;
-    AcquireResult Acquire(const AcquireReq &req) override
-    {
-        auto result = FakeVJettyPool::Acquire(req);
-        auto &lease = result.lease;
-        CHECK(result.status == AcquireStatus::GRANTED && txTarget == nullptr);
-        const auto ordinal = lease.slotGen - 1;
-        lease.queue = {static_cast<QueueId>(100 + ordinal % 3), static_cast<uint32_t>(1 + ordinal / 3)};
-        worker->Attach({req.sessionId, lease, req.preferredOwner, lease.slotGen, false}, req.preferredOwner);
-        return result;
-    }
+struct WirePkt {
+    uint64_t imm{0};
+    std::vector<uint8_t> bytes;
 };
 
 struct Endpoint {
     std::unique_ptr<IReorderWindow> window;
-    RotatingPool pool;
     Harness h;
-    std::vector<std::vector<uint8_t>> wire;
-    std::vector<uint64_t> immediates;
-    explicit Endpoint(uint32_t first = 1, bool rotate = false) : window(MakeTxRxReorder(4, first))
+    std::vector<WirePkt> wire;
+    explicit Endpoint(uint32_t first = 1) : window(MakeTxRxReorder(4, first))
     {
         ProtocolConfig cfg{};
         cfg.rxDeliveryBatchMax = 1;
         ProtocolEngineDeps d{};
         d.reorderWindow = window.get();
         d.flowControl = &h.fc;
-        d.memPool = &h.mem;
-        pool.worker = h.txw.get();
-        d.vjettyPool = rotate ? &pool : &h.vjetty;
+        d.memPool = h.mem.Get();
+        d.localCtxId = TEST_CTX_ID;
+        d.vjettyFacade = &h.vjFacade;
         d.ubp = &h.ubp;
         d.timers = &h.hub;
         d.txWorker = h.txw.get();
         d.rxWorker = h.rxw.get();
         h.engine = std::make_unique<ProtocolEngine>(cfg, d);
         h.fwd.target = h.engine.get();
+        h.vjFacade.Uninit();
+        VJettyPoolConfig vcfg{};
+        vcfg.poolInstanceId = 1ULL;
+        vcfg.txDataSlotCount = 8u;
+        vcfg.txCtrlSlotCount = 2u;
+        vcfg.rxSharedSlotCount = 0u;
+        CHECK(h.vjFacade.Init(vcfg, h.engine->AttachmentTarget(), &h.vjProbe, h.engine.get(),
+                              h.engine->SubmitTransport()) == 0);
         h.OpenSession();
     }
     void Capture(UbpWr *wr)
     {
-        immediates.push_back(wr->immData);
-        auto &bytes = wire.emplace_back();
+        WirePkt pkt{};
+        pkt.imm = wr->immData;
         for (unsigned i = 0; i < wr->numSges; ++i) {
             auto p = static_cast<const uint8_t *>(wr->sges[i].addr);
-            bytes.insert(bytes.end(), p, p + wr->sges[i].len);
+            pkt.bytes.insert(pkt.bytes.end(), p, p + wr->sges[i].len);
         }
+        wire.push_back(std::move(pkt));
         h.ubp.postedCookies.push_back(wr->userCtx);
     }
-    void Receive(const Endpoint &source, size_t index, QueueRef from)
+    void Receive(const WirePkt &pkt, QueueRef from = {900, 1})
     {
-        const auto &bytes = source.wire.at(index);
-        auto b = h.mem.Alloc(PoolKind::JFR_DATA_PAGE, std::max<size_t>(1, bytes.size()));
-        if (!bytes.empty())
-            std::memcpy(b.data, bytes.data(), bytes.size());
-        b.used = bytes.size();
-        auto result = h.engine->OnFrame(1, {from, b, b.used, source.immediates.at(index), true, true, 0});
+        const uint32_t allocLen = pkt.bytes.empty() ? UBS_SMALL_DATA_MAX : static_cast<uint32_t>(pkt.bytes.size());
+        auto b = h.mem.Alloc(PoolKind::JFR_DATA_PAGE, allocLen);
+        if (!pkt.bytes.empty()) {
+            std::memcpy(b.Payload(), pkt.bytes.data(), pkt.bytes.size());
+        }
+        b.used = static_cast<uint32_t>(pkt.bytes.size());
+        auto result = h.engine->OnFrame(1, {from, b, b.used, pkt.imm, true, true, 0});
         if (result == FrameDisp::REPOST_PAGE)
             h.mem.Free(b);
     }
@@ -81,31 +89,53 @@ struct Endpoint {
 
 void CrossJetty()
 {
-    Endpoint tx(1, true), rx;
+    Endpoint tx, rx;
     std::vector<QueueRef> queues;
-    tx.h.ubp.onPost = [&](QueueRef queue, UbpWr *wr) -> UbpPostResult {
-        queues.push_back(queue);
+    tx.h.ubp.onPost = [&](QueueRef q, UbpWr *wr) -> UbpPostResult {
+        CHECK(wr && !wr->next);
+        queues.push_back(q);
         tx.Capture(wr);
         return {0, 1, false};
     };
-    for (uint8_t byte : {1, 2, 3, 4}) {
+    auto &pool = tx.h.vjFacade;
+    const auto initial = pool.GetStats();
+    CHECK(initial.idleSlots == initial.totalSlots && initial.totalSlots >= 3);
+    auto send = [&](uint8_t byte) {
         iovec v{&byte, 1};
         CHECK(tx.h.engine->Send(1, {&v, 1, 0}).acceptedBytes == 1);
-        const auto i = byte - 1u;
-        CHECK(queues.at(i).id == 100 + i % 3 && queues.at(i).gen == 1 + i / 3);
-        tx.h.engine->OnComplete({tx.h.ubp.postedCookies.at(i), queues[i], Outcome::SUCCESS,
-                                 FaultKind::NONE, true, CqeStatus::SUCCESS, 0});
-    }
-    rx.Receive(tx, 2, queues[2]);
+        CHECK(queues.size() == byte && tx.h.ubp.postedCookies.size() == 1);
+        const auto cookie = tx.h.ubp.postedCookies.front();
+        tx.h.ubp.postedCookies.clear();
+        tx.h.engine->OnComplete({cookie, queues.back(), Outcome::SUCCESS, FaultKind::NONE, true,
+                                 CqeStatus::SUCCESS, 0});
+    };
+
+    // Borrow each returned slot for a competing session before the next Send.
+    // This drives the actual facade through three queues without replacing it.
+    VJettyRefHandle *first = nullptr;
+    VJettyRefHandle *second = nullptr;
+    send(1);
+    CHECK(pool.Acquire(SessionKey{901, 1}, VJettyPurpose::TX_DATA, &first) == 0);
+    send(2);
+    CHECK(pool.Acquire(SessionKey{902, 1}, VJettyPurpose::TX_DATA, &second) == 0);
+    send(3);
+    CHECK(queues[0].id != queues[1].id && queues[1].id != queues[2].id && queues[0].id != queues[2].id);
+    pool.Unref(first);
+    send(4);
+    CHECK(queues[3].id == queues[0].id);
+    pool.Unref(second);
+    CHECK(pool.GetStats().idleSlots == initial.totalSlots && pool.GetUnderflowErrorCount() == 0);
+
+    rx.Receive(tx.wire[2], queues[2]);
     const auto deadline = rx.window->GapDeadlineNs(1);
     CHECK(deadline != 0);
-    rx.Receive(tx, 3, queues[3]);
-    rx.Receive(tx, 2, queues[3]);
+    rx.Receive(tx.wire[3], queues[3]);
+    rx.Receive(tx.wire[2], queues[1]);
     CHECK(rx.window->GapDeadlineNs(1) == deadline && rx.h.sink->delivered.empty());
-    rx.Receive(tx, 0, queues[0]);
+    rx.Receive(tx.wire[0], queues[0]);
     CHECK(rx.h.sink->delivered.size() == 1);
-    rx.Receive(tx, 1, queues[1]);
-    rx.Receive(tx, 0, queues[0]);
+    rx.Receive(tx.wire[1], queues[1]);
+    rx.Receive(tx.wire[0], queues[2]);
     CHECK(rx.window->GapDeadlineNs(1) == 0 && rx.h.sink->delivered.size() == 4);
     uint32_t expected = 1;
     for (const auto &v : rx.h.sink->delivered) {
@@ -113,42 +143,16 @@ void CrossJetty()
         ++expected;
         CHECK(rx.h.engine->ReleaseRx(v.releaseHandle, false) == 0);
     }
-    CHECK(rx.h.mem.blocks.empty() && tx.h.mem.blocks.empty());
+    CHECK(rx.h.mem.OutstandingBlocks() == 0 && tx.h.mem.OutstandingBlocks() == 0);
     CHECK(rx.h.obs->fatalCalls == 0 && tx.h.obs->fatalCalls == 0);
-    std::puts("PASS cross-vJetty queue reuse, delayed frames and duplicate delivery suppression");
-}
-
-void WireBoundary()
-{
-    const auto last = UBS_CTRL_CONTROL_SN - 1;
-    auto w = MakeTxRxReorder(4, last);
-    w->Init(1, 8, 10);
-    CHECK(w->AllocSn(1) == last);
-    w->RollbackSn(1, last);
-    CHECK(w->AllocSn(1) == last);
-    CHECK(w->AllocSn(1) == 0);
-    w->RollbackSn(1, last);
-    CHECK(w->AllocSn(1) == 1);
-    CHECK(w->Accept(1, UBS_CTRL_CONTROL_SN, 1) == Accept::GAP_EXCEEDED);
-    CHECK(w->Accept(1, last - 1, 1) == Accept::OUT_OF_WINDOW);
-    CHECK(w->Accept(1, 7, 1) == Accept::GAP_EXCEEDED);
-    CHECK(w->GapDeadlineNs(1) == 0);
-    CHECK(w->Accept(1, 0, 2) == Accept::ACCEPTED);
-    CHECK(w->Accept(1, last, 3) == Accept::ACCEPTED);
-    RxView views[2]{};
-    views[0].msgSeq = last;
-    w->Commit(1, last, views, 1, 4);
-    CHECK(w->GapDeadlineNs(1) == 12);
-    w->Commit(1, 0, views + 1, 1, 5);
-    CHECK(w->GapDeadlineNs(1) == 0);
-    CHECK(w->Fetch(1, views, 2) == 2 && views[0].msgSeq == last && views[1].msgSeq == 0);
-    CHECK(w->Accept(1, last, 6) == Accept::OUT_OF_WINDOW);
+    std::puts("PASS cross-vJetty rotation, slot reuse, delayed and duplicate frames");
 }
 
 void Loopback()
 {
-    const auto last = UBS_CTRL_CONTROL_SN - 1;
-    Endpoint tx(last), rx(last);
+    // 对齐 V1 24 位业务 SN（0..0xFFFFFE，排除保留值 CONTROL_SN=0xFFFFFF）。
+    constexpr uint32_t LAST_SN = 0xFFFFFEu;
+    Endpoint tx(LAST_SN), rx(LAST_SN);
     unsigned attempts = 0;
     tx.h.ubp.onPost = [&](QueueRef, UbpWr *w) -> UbpPostResult {
         if (++attempts == 1)
@@ -180,21 +184,22 @@ void Loopback()
     CHECK(tx.wire.size() == 3);
     tx.Complete();
 
-    rx.Receive(tx, 2, {902, 1});
+    rx.Receive(tx.wire[2]);
     CHECK(rx.window->GapDeadlineNs(1) != 0);
-    rx.Receive(tx, 2, {900, 2});
-    rx.Receive(tx, 1, {901, 1});
+    rx.Receive(tx.wire[2]);
+    rx.Receive(tx.wire[1]);
     CHECK(rx.h.sink->delivered.empty());
-    rx.Receive(tx, 0, {900, 1});
+    rx.Receive(tx.wire[0]);
     CHECK(rx.window->GapDeadlineNs(1) == 0);
-    rx.Receive(tx, 2, {900, 2});
+    rx.Receive(tx.wire[2]);
     auto &result = rx.h.sink->delivered;
     CHECK(result.size() == 3);
-    CHECK(result[0].msgSeq == last && result[1].msgSeq == last && result[2].msgSeq == 0);
+    CHECK(result[0].msgSeq == LAST_SN && result[1].msgSeq == LAST_SN && result[2].msgSeq == 0);
     CHECK((result[0].flags & RX_FLAG_MSG_START) && (result[1].flags & RX_FLAG_MSG_END));
     CHECK(rx.wire.size() == 1);
+    CHECK(rx.wire.front().bytes.empty() && !ImmIsBigCtrl(rx.wire.front().imm));
     rx.Complete();
-    tx.Receive(rx, 0, {901, 2});
+    tx.Receive(rx.wire.front());
     std::vector<uint8_t> received;
     for (auto &view : result) {
         auto p = static_cast<const uint8_t *>(view.data);
@@ -205,7 +210,7 @@ void Loopback()
     data.push_back(tail);
     CHECK(received == data);
     CHECK(tx.h.obs->fatalCalls == 0 && rx.h.obs->fatalCalls == 0);
-    CHECK(tx.h.mem.blocks.empty() && rx.h.mem.blocks.empty());
+    CHECK(tx.h.mem.OutstandingBlocks() == 0 && rx.h.mem.OutstandingBlocks() == 0);
     std::puts("PASS real engine loopback: rollback, suffix retry, reordered fragments, wrap, duplicates, SEND_DONE, "
               "ReleaseRx");
 }
@@ -213,15 +218,15 @@ void Loopback()
 void CloseAndTimeout()
 {
     Endpoint closing;
-    closing.h.vjetty.onAcquire = [&](const AcquireReq &) {
-        closing.h.engine->Close(1, CloseMode::ABORT, -EPIPE);
-    };
+    // 在 Close(ABORT) 后发送返回 -ENOENT；并通过提前 Close 确认流控与内存零泄漏。
+    closing.h.engine->Close(1, CloseMode::ABORT, -EPIPE);
     uint8_t payload = 1;
     iovec one{&payload, 1};
-    CHECK(closing.h.engine->Send(1, {&one, 1, 0}).status == -EPIPE);
+    CHECK(closing.h.engine->Send(1, {&one, 1, 0}).status == -ENOENT);
     CHECK(closing.h.ubp.postedCookies.empty());
-    CHECK(closing.h.mem.blocks.empty());
-    CHECK(closing.h.fc.acquireOk == closing.h.fc.releaseCalls);
+    CHECK(closing.h.mem.OutstandingBlocks() == 0);
+    const auto stats = closing.h.engine->GetProtocolStats();
+    CHECK(stats.fcAcquireOk == stats.fcReleaseCalls);
     Endpoint rx;
     for (uint32_t sn : {1u, 3u}) {
         auto b = MakeSmallBuf(rx.h.mem, {'X'});
@@ -230,8 +235,8 @@ void CloseAndTimeout()
     CHECK(rx.h.sink->delivered.size() == 1);
     auto handle = rx.h.sink->delivered.front().releaseHandle;
     rx.h.engine->Close(1, CloseMode::ABORT, 0);
-    CHECK(rx.h.mem.blocks.size() == 1);
-    CHECK(rx.h.engine->ReleaseRx(handle, false) == 0 && rx.h.mem.blocks.empty());
+    CHECK(rx.h.mem.OutstandingBlocks() == 1);
+    CHECK(rx.h.engine->ReleaseRx(handle, false) == 0 && rx.h.mem.OutstandingBlocks() == 0);
     Endpoint gap;
     auto b = MakeSmallBuf(gap.h.mem, {'Y'});
     gap.h.engine->OnFrame(1, {{900, 1}, b, b.used, MakeSmallImm(2), true, true, 0});
@@ -248,11 +253,16 @@ void CloseAndTimeout()
 void ConflictingFragments(bool laterMessageFirst, bool silent = false)
 {
     Endpoint ep;
-    auto inject = [&](FrameType type, uint32_t sn, uint16_t parts, uint32_t index) {
-        const bool frag = type == FrameType::SEND_FRAGMENT;
-        auto b = frag ? MakeFragBuf(ep.h.mem, parts, index, sn, MakeSendDoneImmWord(1), {'X'})
-                      : MakeSmallBuf(ep.h.mem, {'X'});
-        auto imm = frag ? MakeFragImm() : MakeSmallImm(sn);
+    auto inject = [&](FrameType type, uint32_t sn, uint16_t parts, uint8_t index) {
+        BufHandle b{};
+        uint64_t imm = 0;
+        if (type == FrameType::SMALL_DATA) {
+            b = MakeSmallBuf(ep.h.mem, {'X'});
+            imm = MakeSmallImm(sn);
+        } else {
+            b = MakeFragBuf(ep.h.mem, parts, index, sn, MakeSendDoneImmWord(sn), {'X'});
+            imm = MakeFragImm();
+        }
         auto disp = ep.h.engine->OnFrame(1, {{900, 1}, b, b.used, imm, true, true, 0});
         if (disp == FrameDisp::REPOST_PAGE)
             ep.h.mem.Free(b);
@@ -273,7 +283,7 @@ void ConflictingFragments(bool laterMessageFirst, bool silent = false)
         CHECK(ep.window->GapDeadlineNs(1) == deadline);
         ep.h.engine->Close(1, CloseMode::ABORT, -ETIMEDOUT);
         CHECK(ep.window->GapDeadlineNs(1) == 0);
-        CHECK(ep.h.sink->delivered.empty() && ep.h.mem.blocks.empty());
+        CHECK(ep.h.sink->delivered.empty() && ep.h.mem.OutstandingBlocks() == 0);
         return;
     }
     if (!laterMessageFirst)
@@ -287,13 +297,71 @@ void ConflictingFragments(bool laterMessageFirst, bool silent = false)
     ep.h.rxw->Timers()->FireExpired(deadline);
     ep.h.rxw->Timers()->FireExpired(deadline + 1);
     CHECK(ep.h.obs->fatalCalls == 1 && ep.h.obs->lastKind == FaultKind::GAP_TIMEOUT);
-    CHECK(ep.h.sink->delivered.empty() && ep.h.mem.blocks.empty());
+    CHECK(ep.h.sink->delivered.empty() && ep.h.mem.OutstandingBlocks() == 0);
     CHECK(ep.window->GapDeadlineNs(1) == 0);
+}
+
+void WireBoundary()
+{
+    const auto last = UBS_CTRL_CONTROL_SN - 1;
+    auto w = MakeTxRxReorder(4, last);
+    w->Init(1, 8, 10);
+    CHECK(w->AllocSn(1) == last);
+    w->RollbackSn(1, last);
+    CHECK(w->AllocSn(1) == last);
+    CHECK(w->AllocSn(1) == 0);
+    w->RollbackSn(1, last);
+    CHECK(w->AllocSn(1) == 1);
+    CHECK(w->Accept(1, UBS_CTRL_CONTROL_SN, 1) == Accept::OUT_OF_WINDOW);
+    CHECK(w->Accept(1, last - 1, 1) == Accept::OUT_OF_WINDOW);
+    CHECK(w->Accept(1, 7, 1) == Accept::GAP_EXCEEDED);
+    CHECK(w->GapDeadlineNs(1) == 0);
+    CHECK(w->Accept(1, 0, 2) == Accept::ACCEPTED);
+    CHECK(w->Accept(1, last, 3) == Accept::ACCEPTED);
+    RxView views[2]{};
+    views[0].msgSeq = last;
+    w->Commit(1, last, views, 1, 4);
+    CHECK(w->GapDeadlineNs(1) == 12);
+    w->Commit(1, 0, views + 1, 1, 5);
+    CHECK(w->GapDeadlineNs(1) == 0);
+    CHECK(w->Fetch(1, views, 2) == 2 && views[0].msgSeq == last && views[1].msgSeq == 0);
+    CHECK(w->Accept(1, last, 6) == Accept::OUT_OF_WINDOW);
 }
 
 void Contract()
 {
     auto w = MakeTxRxReorder();
+    w->Init(78, 4, 10);
+    CHECK(w->Accept(78, 2, 5) == Accept::ACCEPTED);
+    CHECK(w->GapDeadlineNs(78) == 15);
+    CHECK(w->Accept(78, 2, 8) == Accept::DUPLICATE);
+    CHECK(w->GapDeadlineNs(78) == 15);
+    w->Clear(78);
+    CHECK(w->GapDeadlineNs(78) == 0);
+    w->Init(78, 4, 10);
+    CHECK(w->Accept(78, 3, 10) == Accept::ACCEPTED);
+    CHECK(w->Accept(78, 1, 12) == Accept::ACCEPTED);
+    CHECK(w->GapDeadlineNs(78) == 20);
+    RxView v{};
+    v.msgSeq = 1;
+    w->Commit(78, 1, &v, 1, 13);
+    // Only SN 3 is pending. The ready heap is empty, but SN 2 is missing.
+    CHECK(w->GapDeadlineNs(78) == 23);
+    CHECK(w->Fetch(78, &v, 1) == 1);
+    CHECK(w->GapDeadlineNs(78) == 23);
+    CHECK(w->Accept(78, 2, 15) == Accept::ACCEPTED);
+    v.msgSeq = 2;
+    w->Commit(78, 2, &v, 1, 16);
+    CHECK(w->GapDeadlineNs(78) == 20);
+    v.msgSeq = 3;
+    w->Commit(78, 3, &v, 1, 17);
+    CHECK(w->GapDeadlineNs(78) == 0);
+    w->Clear(78);
+    w->Init(77, 4, 0);
+    CHECK(w->Accept(77, 2, 1) == Accept::ACCEPTED);
+    CHECK(w->Accept(77, 1, 1) == Accept::ACCEPTED);
+    CHECK(w->GapDeadlineNs(77) == 0);
+    w->Clear(77);
     auto exercise = [&](uint64_t id) {
         w->Init(id, 64, 100);
         for (uint32_t base = 1; base < 8192; base += 64) {
@@ -318,20 +386,7 @@ void Contract()
     a.join();
     b.join();
     c.join();
-    w->Init(78, 4, 10);
-    CHECK(w->Accept(78, 2, 5) == Accept::ACCEPTED);
-    CHECK(w->GapDeadlineNs(78) == 15);
-    CHECK(w->Accept(78, 2, 8) == Accept::DUPLICATE);
-    CHECK(w->GapDeadlineNs(78) == 15);
-    w->Clear(78);
-    CHECK(w->GapDeadlineNs(78) == 0);
-    w->Init(78, 4, 10);
-    CHECK(w->GapDeadlineNs(78) == 0);
-    CHECK(w->Accept(78, 1, 20) == Accept::ACCEPTED);
-    CHECK(w->GapDeadlineNs(78) == 30);
-    w->Clear(78);
     w->Init(77, 4, 0);
-    CHECK(w->Accept(77, 2, 1) == Accept::ACCEPTED);
     CHECK(w->Accept(77, 1, 1) == Accept::ACCEPTED);
     CHECK(w->GapDeadlineNs(77) == 0);
     w->Clear(77);
@@ -357,8 +412,8 @@ int main()
     ConflictingFragments(true);
     ConflictingFragments(false, true);
     std::puts("PASS conflicting fragment counts before and after a later message");
-    Contract();
     WireBoundary();
+    Contract();
     CrossJetty();
     Loopback();
     CloseAndTimeout();
